@@ -1,0 +1,688 @@
+rootProject.name = 'LegendaryPickaxes'
+
+plugins {
+    id 'java'
+}
+
+group = 'br.com.legendarypickaxes'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+
+    maven {
+        url = 'https://repo.papermc.io/repository/maven-public/'
+    }
+}
+
+dependencies {
+    compileOnly 'io.papermc.paper:paper-api:26.3.build.278-stable'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+jar {
+    archiveBaseName = 'LegendaryPickaxes'
+}
+
+name: LegendaryPickaxes
+version: 1.0.0
+main: br.com.legendarypickaxes.LegendaryPickaxes
+api-version: '26.3'
+author: Carlos
+description: Picaretas lendarias com mineracao em area.
+
+commands:
+  lpickaxes:
+    description: Gerencia as picaretas lendarias.
+    usage: /lpickaxes <give|reload>
+    aliases: [legendarypickaxes]
+    permission: legendarypickaxes.admin
+
+permissions:
+  legendarypickaxes.admin:
+    description: Permite administrar as picaretas lendarias.
+    default: op
+
+settings:
+  blocks-per-tick: 48
+  max-queued-blocks: 4095
+
+pickaxes:
+  lp3:
+    enabled: true
+    area: 3
+
+  lp5:
+    enabled: true
+    area: 5
+
+  annihilator:
+    enabled: true
+    area: 16
+
+  world_destroyer:
+    enabled: true
+    area: 64
+
+messages:
+  no-permission: "&cVoce nao tem permissao."
+  player-not-found: "&cJogador nao encontrado."
+  invalid-pickaxe: "&cPicareta invalida."
+  invalid-amount: "&cQuantidade invalida. Use de 1 a 64."
+  item-received: "&aVoce recebeu &e{amount}x {item}&a."
+  inventory-full: "&eAlguns itens foram deixados no chao."
+  reloaded: "&aConfiguracao recarregada."
+  usage: "&eUse: /lpickaxes give <jogador> <lp3|lp5|annihilator|world_destroyer> [quantidade]"
+
+effects:
+  break-sound: true
+
+package br.com.legendarypickaxes;
+
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.util.ArrayDeque;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
+
+public final class LegendaryPickaxes extends JavaPlugin
+        implements Listener, CommandExecutor {
+
+    private NamespacedKey typeKey;
+    private NamespacedKey instanceKey;
+
+    private final Queue<QueuedBlock> blockQueue = new ArrayDeque<>();
+    private final Set<UUID> internallyBreaking = new HashSet<>();
+
+    private enum PickaxeType {
+
+        LP3(
+                "lp3",
+                "LP3Diamond Pickaxe",
+                Material.DIAMOND_PICKAXE,
+                3,
+                false
+        ),
+
+        LP5(
+                "lp5",
+                "LP5Diamond Pickaxe",
+                Material.DIAMOND_PICKAXE,
+                5,
+                true
+        ),
+
+        ANNIHILATOR(
+                "annihilator",
+                "Aniquiladora de Chunks",
+                Material.NETHERITE_PICKAXE,
+                16,
+                false
+        ),
+
+        WORLD_DESTROYER(
+                "world_destroyer",
+                "Destruidora de Mundos",
+                Material.NETHERITE_PICKAXE,
+                64,
+                false
+        );
+
+        private final String id;
+        private final String displayName;
+        private final Material material;
+        private final int defaultArea;
+        private final boolean glint;
+
+        PickaxeType(
+                String id,
+                String displayName,
+                Material material,
+                int defaultArea,
+                boolean glint
+        ) {
+            this.id = id;
+            this.displayName = displayName;
+            this.material = material;
+            this.defaultArea = defaultArea;
+            this.glint = glint;
+        }
+
+        private static PickaxeType fromId(String id) {
+            for (PickaxeType type : values()) {
+                if (type.id.equalsIgnoreCase(id)) {
+                    return type;
+                }
+            }
+            return null;
+        }
+    }
+
+    private record QueuedBlock(
+            Player player,
+            World world,
+            int x,
+            int y,
+            int z,
+            UUID toolId
+    ) {}
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+
+        typeKey = new NamespacedKey(this, "pickaxe_type");
+        instanceKey = new NamespacedKey(this, "pickaxe_instance");
+
+        getServer().getPluginManager().registerEvents(this, this);
+        getCommand("lpickaxes").setExecutor(this);
+
+        Bukkit.getScheduler().runTaskTimer(
+                this,
+                this::processQueue,
+                1L,
+                1L
+        );
+
+        getLogger().info("LegendaryPickaxes ativado!");
+    }
+
+    @Override
+    public void onDisable() {
+        blockQueue.clear();
+        internallyBreaking.clear();
+    }
+
+    private String color(String message) {
+        return ChatColor.translateAlternateColorCodes('&', message);
+    }
+
+    private void sendMessage(
+            CommandSender sender,
+            String path,
+            String fallback
+    ) {
+        sender.sendMessage(
+                color(getConfig().getString("messages." + path, fallback))
+        );
+    }
+
+    private int getArea(PickaxeType type) {
+        return Math.max(
+                1,
+                getConfig().getInt(
+                        "pickaxes." + type.id + ".area",
+                        type.defaultArea
+                )
+        );
+    }
+
+    private boolean isPickaxeEnabled(PickaxeType type) {
+        return getConfig().getBoolean(
+                "pickaxes." + type.id + ".enabled",
+                true
+        );
+    }
+
+    private ItemStack createPickaxe(PickaxeType type) {
+        ItemStack item = new ItemStack(type.material);
+        ItemMeta meta = item.getItemMeta();
+
+        if (meta == null) {
+            return item;
+        }
+
+        meta.setDisplayName(color("&b&l" + type.displayName));
+
+        meta.setLore(java.util.List.of(
+                color("&7Picareta lendaria"),
+                color("&7Mineracao em area: &e" + getArea(type) + "x" + getArea(type)),
+                color("&8Legendary Pickaxes")
+        ));
+
+        if (type.glint) {
+            meta.setEnchantmentGlintOverride(true);
+        }
+
+        meta.getPersistentDataContainer().set(
+                typeKey,
+                PersistentDataType.STRING,
+                type.id
+        );
+
+        meta.getPersistentDataContainer().set(
+                instanceKey,
+                PersistentDataType.STRING,
+                UUID.randomUUID().toString()
+        );
+
+        item.setItemMeta(meta);
+        item.setAmount(1);
+
+        return item;
+    }
+
+    private PickaxeType getPickaxeType(ItemStack item) {
+        if (item == null || item.getType().isAir() || !item.hasItemMeta()) {
+            return null;
+        }
+
+        String id = item.getItemMeta()
+                .getPersistentDataContainer()
+                .get(typeKey, PersistentDataType.STRING);
+
+        if (id == null) {
+            return null;
+        }
+
+        return PickaxeType.fromId(id);
+    }
+
+    private UUID getToolId(ItemStack item) {
+        if (item == null || !item.hasItemMeta()) {
+            return null;
+        }
+
+        String value = item.getItemMeta()
+                .getPersistentDataContainer()
+                .get(instanceKey, PersistentDataType.STRING);
+
+        if (value == null) {
+            return null;
+        }
+
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException exception) {
+            return null;
+        }
+    }
+
+    private boolean isHoldingTool(Player player, UUID toolId) {
+        ItemStack item = player.getInventory().getItemInMainHand();
+
+        if (getPickaxeType(item) == null) {
+            return false;
+        }
+
+        UUID currentId = getToolId(item);
+
+        return toolId.equals(currentId);
+    }
+
+    private BlockFace getHitFace(Player player, Block block) {
+        var eye = player.getEyeLocation();
+
+        var result = block.getWorld().rayTraceBlocks(
+                eye,
+                eye.getDirection(),
+                6.0
+        );
+
+        if (result != null && result.getHitBlock() != null) {
+            if (result.getHitBlock().equals(block)
+                    && result.getHitBlockFace() != null) {
+                return result.getHitBlockFace();
+            }
+        }
+
+        double dx = eye.getX() - (block.getX() + 0.5);
+        double dy = eye.getY() - (block.getY() + 0.5);
+        double dz = eye.getZ() - (block.getZ() + 0.5);
+
+        double ax = Math.abs(dx);
+        double ay = Math.abs(dy);
+        double az = Math.abs(dz);
+
+        if (ay >= ax && ay >= az) {
+            return dy >= 0 ? BlockFace.UP : BlockFace.DOWN;
+        }
+
+        if (ax >= ay && ax >= az) {
+            return dx >= 0 ? BlockFace.EAST : BlockFace.WEST;
+        }
+
+        return dz >= 0 ? BlockFace.SOUTH : BlockFace.NORTH;
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent event) {
+        Player player = event.getPlayer();
+
+        if (internallyBreaking.contains(player.getUniqueId())) {
+            return;
+        }
+
+        ItemStack tool = player.getInventory().getItemInMainHand();
+        PickaxeType type = getPickaxeType(tool);
+
+        if (type == null || !isPickaxeEnabled(type)) {
+            return;
+        }
+
+        UUID toolId = getToolId(tool);
+
+        if (toolId == null) {
+            return;
+        }
+
+        int area = getArea(type);
+
+        if (area <= 1) {
+            return;
+        }
+
+        Block origin = event.getBlock();
+        BlockFace face = getHitFace(player, origin);
+
+        addAreaToQueue(player, origin, face, area, toolId);
+    }
+
+    private void addAreaToQueue(
+            Player player,
+            Block origin,
+            BlockFace face,
+            int area,
+            UUID toolId
+    ) {
+        int start = -(area / 2);
+
+        int maxQueued = Math.max(
+                0,
+                getConfig().getInt("settings.max-queued-blocks", 4095)
+        );
+
+        int added = 0;
+
+        for (int a = 0; a < area; a++) {
+            for (int b = 0; b < area; b++) {
+
+                int offsetA = start + a;
+                int offsetB = start + b;
+
+                int x = origin.getX();
+                int y = origin.getY();
+                int z = origin.getZ();
+
+                switch (face) {
+                    case UP, DOWN -> {
+                        x += offsetA;
+                        z += offsetB;
+                    }
+
+                    case NORTH, SOUTH -> {
+                        x += offsetA;
+                        y += offsetB;
+                    }
+
+                    case EAST, WEST -> {
+                        z += offsetA;
+                        y += offsetB;
+                    }
+
+                    default -> {
+                        x += offsetA;
+                        z += offsetB;
+                    }
+                }
+
+                if (x == origin.getX()
+                        && y == origin.getY()
+                        && z == origin.getZ()) {
+                    continue;
+                }
+
+                if (blockQueue.size() >= maxQueued) {
+                    return;
+                }
+
+                blockQueue.add(new QueuedBlock(
+                        player,
+                        origin.getWorld(),
+                        x,
+                        y,
+                        z,
+                        toolId
+                ));
+
+                added++;
+
+                if (added >= maxQueued) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private void processQueue() {
+        int blocksPerTick = Math.max(
+                1,
+                getConfig().getInt("settings.blocks-per-tick", 48)
+        );
+
+        int processed = 0;
+
+        while (processed < blocksPerTick && !blockQueue.isEmpty()) {
+            QueuedBlock queued = blockQueue.poll();
+
+            if (queued == null) {
+                continue;
+            }
+
+            processed++;
+
+            Player player = queued.player();
+
+            if (!player.isOnline()) {
+                continue;
+            }
+
+            if (!isHoldingTool(player, queued.toolId())) {
+                continue;
+            }
+
+            World world = queued.world();
+
+            int chunkX = queued.x() >> 4;
+            int chunkZ = queued.z() >> 4;
+
+            // Nunca carrega chunks automaticamente.
+            if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                continue;
+            }
+
+            Block block = world.getBlockAt(
+                    queued.x(),
+                    queued.y(),
+                    queued.z()
+            );
+
+            if (block.getType().isAir()) {
+                continue;
+            }
+
+            if (block.isLiquid()) {
+                continue;
+            }
+
+            UUID playerId = player.getUniqueId();
+
+            internallyBreaking.add(playerId);
+
+            try {
+                // Usa a quebra normal do jogador:
+                // eventos, drops, XP e durabilidade.
+                player.breakBlock(block);
+            } catch (Exception exception) {
+                getLogger().warning(
+                        "Erro ao quebrar bloco: " + exception.getMessage()
+                );
+            } finally {
+                internallyBreaking.remove(playerId);
+            }
+        }
+    }
+
+    @Override
+    public boolean onCommand(
+            CommandSender sender,
+            Command command,
+            String label,
+            String[] args
+    ) {
+        if (!sender.hasPermission("legendarypickaxes.admin")) {
+            sendMessage(sender, "no-permission", "&cSem permissao.");
+            return true;
+        }
+
+        if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+            reloadConfig();
+            sendMessage(sender, "reloaded", "&aConfiguracao recarregada.");
+            return true;
+        }
+
+        if (args.length >= 3 && args[0].equalsIgnoreCase("give")) {
+            Player target = Bukkit.getPlayerExact(args[1]);
+
+            if (target == null) {
+                sendMessage(sender, "player-not-found", "&cJogador nao encontrado.");
+                return true;
+            }
+
+            PickaxeType type = PickaxeType.fromId(args[2]);
+
+            if (type == null) {
+                sendMessage(sender, "invalid-pickaxe", "&cPicareta invalida.");
+                return true;
+            }
+
+            int amount = 1;
+
+            if (args.length >= 4) {
+                try {
+                    amount = Integer.parseInt(args[3]);
+                } catch (NumberFormatException exception) {
+                    amount = -1;
+                }
+            }
+
+            if (amount < 1 || amount > 64) {
+                sendMessage(sender, "invalid-amount", "&cQuantidade invalida.");
+                return true;
+            }
+
+            for (int i = 0; i < amount; i++) {
+                Map<Integer, ItemStack> leftovers =
+                        target.getInventory().addItem(createPickaxe(type));
+
+                if (!leftovers.isEmpty()) {
+                    leftovers.values().forEach(item ->
+                            target.getWorld().dropItemNaturally(
+                                    target.getLocation(),
+                                    item
+                            )
+                    );
+                }
+            }
+
+            String message = getConfig().getString(
+                    "messages.item-received",
+                    "&aVoce recebeu {amount}x {item}."
+            );
+
+            target.sendMessage(color(
+                    message
+                            .replace("{amount}", String.valueOf(amount))
+                            .replace("{item}", type.displayName)
+            ));
+
+            if (target.getInventory().firstEmpty() == -1) {
+                sendMessage(sender, "inventory-full", "&eInventario cheio.");
+            }
+
+            return true;
+        }
+
+        sendMessage(
+                sender,
+                "usage",
+                "&eUse: /lpickaxes give <jogador> <id> [quantidade]"
+        );
+
+        return true;
+    }
+}
+
+name: Build LegendaryPickaxes
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Configurar Gradle 9.2.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Compilar plugin
+        run: gradle clean build --no-daemon
+
+      - name: Enviar JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: LegendaryPickaxes
+          path: build/libs/LegendaryPickaxes-1.0.0.jar
+
+/lpickaxes give Carlos lp3 1
+/lpickaxes give Carlos lp5 1
+/lpickaxes give Carlos annihilator 1
+/lpickaxes give Carlos world_destroyer 1
+/lpickaxes reload
+
